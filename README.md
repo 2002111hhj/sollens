@@ -4,6 +4,21 @@ Long Tail hackathon entry (AI Agents with CoinGecko Data track, CoinGecko × Sup
 Minimal runnable version: a deterministic multi-step agent loop (no LLM required)
 that investigates a Solana token and returns a sourced risk verdict.
 
+## Screenshots
+
+![SolLens homepage](docs/images/home.png)
+*Homepage — paste a token mint and analyze; no wallet needed.*
+
+![USDC analysis report](docs/images/usdc-report.png)
+*USDC report — LOW RISK 0/100. Active mint/freeze authorities are a regulated
+stablecoin's normal issuer control, not a rug signal.*
+
+![BONK analysis report](docs/images/bonk-report.png)
+*BONK report — LOW RISK 13/100. Thin top-pool liquidity is flagged and scored.*
+
+![Analysis flow](docs/images/demo.gif)
+*Analysis flow in 15 seconds — homepage to USDC verdict.*
+
 ## What it does
 
 Given a token mint address (and optionally a wallet address), the agent investigates in order:
