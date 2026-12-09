@@ -1,4 +1,5 @@
 # SolLens — Solana Token Pre-Trade / Portfolio Risk Agent
+**Live demo:** https://sollens.onrender.com — free instance, the first visit after idle can take about a minute to wake up.
 
 Long Tail hackathon entry (AI Agents with CoinGecko Data track, CoinGecko × Superteam).
 Minimal runnable version: a deterministic multi-step agent loop (no LLM required)
