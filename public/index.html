@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolLens — Solana Token Risk Agent</title>
+<script src="https://unpkg.com/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; line-height: 1.5; }
+  h1 { font-size: 1.6rem; } .sub { color: #555; }
+  input[type=text] { width: 100%; padding: .6rem; font-size: 1rem; box-sizing: border-box; }
+  button { padding: .6rem 1.2rem; font-size: 1rem; margin-top: .5rem; cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  .verdict { font-size: 1.4rem; font-weight: 700; padding: .8rem; border-radius: 8px; margin: 1rem 0; }
+  .HIGH { background: #fde8e8; color: #9b1c1c; } .MEDIUM { background: #fef3c7; color: #92400e; }
+  .LOW { background: #dcfce7; color: #166534; }
+  .UNKNOWN { background: #f3f4f6; color: #4b5563; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: .8rem 0; }
+  .flag-high { color: #9b1c1c; } .flag-medium { color: #92400e; } .flag-low { color: #166534; }
+  code { background: #f3f4f6; padding: .1rem .3rem; border-radius: 4px; }
+  .attr { font-size: .85rem; color: #666; margin-top: 2rem; }
+  .nodata { color: #888; font-style: italic; }
+  pre { background: #f9fafb; padding: .8rem; overflow-x: auto; border-radius: 8px; font-size: .85rem; }
+  details { margin-top: .5rem; }
+  .stable { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: .5rem .7rem; margin-top: .5rem; color: #1e40af; }
+</style>
+</head>
+<body>
+<h1>🔎 SolLens</h1>
+<p class="sub">Pre-Trade / Portfolio Risk Agent for Solana tokens. Deterministic multi-step
+investigation — no LLM required. Wallet connection is optional; analysis works without one.</p>
+
+<label for="mint">Token mint address</label>
+<input type="text" id="mint" placeholder="e.g. EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v (USDC)">
+<button onclick="analyze()">Analyze token</button>
+<button onclick="fillExample('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')">USDC example</button>
+<button onclick="fillExample('So11111111111111111111111111111111111111112')">wSOL example</button>
+
+<p>
+  <label for="wallet">Optional wallet address (loads SPL holdings for portfolio mode)</label>
+  <input type="text" id="wallet" placeholder="Solana wallet address (optional)">
+  <button onclick="loadWallet()">Load holdings</button>
+</p>
+<div id="walletOut"></div>
+<div id="out"></div>
+
+<p class="attr">Data by CoinGecko API · On-chain data via Solana RPC · SolLens is a research tool, not investment advice. Analysis never executes a swap; memo attestation is an optional user-signed transaction (small SOL fee), Jupiter quotes are display-only.</p>
+
+<script>
+function fillExample(m) { document.getElementById('mint').value = m; analyze(); }
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = (v, prefix='$') => (v === null || v === undefined || v === '') ? '<span class="nodata">no data</span>' : esc(prefix + Number(v).toLocaleString());
+let lastReport = null;
+const phantomAvailable = () => !!(window.solana && window.solana.isPhantom);
+
+async function analyze() {
+  const mint = document.getElementById('mint').value.trim();
+  const out = document.getElementById('out');
+  if (!mint) { out.innerHTML = '<p>Enter a mint address first.</p>'; return; }
+  out.innerHTML = '<p>Investigating… (CoinGecko onchain → OHLCV/trades → Solana RPC → peers)</p>';
+  let r;
+  try { r = await fetch('/api/analyze?mint=' + encodeURIComponent(mint)); }
+  catch (e) { out.innerHTML = '<p>Network error: ' + esc(e.message) + '</p>'; return; }
+  const d = await r.json();
+  if (!r.ok) { out.innerHTML = '<p>Error: ' + esc(d.error || r.status) + '</p>'; return; }
+  lastReport = d;
+  const cls = d.verdict.startsWith('HIGH') ? 'HIGH' : d.verdict.startsWith('MEDIUM') ? 'MEDIUM' : d.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'LOW';
+  const scoreText = (d.risk_score === null || d.risk_score === undefined) ? 'no score — insufficient data' : d.risk_score + '/100';
+  let h = `<div class="verdict ${cls}">${esc(d.verdict)} — risk score ${scoreText}</div>`;
+  h += `<div class="card"><b>${esc(d.token?.name || 'Unknown token')}</b> (${esc(d.token?.symbol || 'no data')})<br>
+    Price: ${d.token ? fmt(d.token.price_usd) : '<span class="nodata">no data</span>'} ·
+    Market cap: ${d.token ? fmt(d.token.market_cap_usd) : '<span class="nodata">no data</span>'} ·
+    FDV: ${d.token ? fmt(d.token.fdv_usd) : '<span class="nodata">no data</span>'}<br>
+    Top-pool liquidity: ${fmt(d.liquidity_usd)} ·
+    Top-20 holder share: ${d.top20_holder_pct === null ? '<span class="nodata">no data</span>' : d.top20_holder_pct.toFixed(1) + '%'}<br>
+    Mint authority: ${d.authorities_verified ? (d.mint_authority ? esc(d.mint_authority) : '<span class="nodata">none (renounced)</span>') : '<span class="nodata">unverified (RPC lookup failed)</span>'} ·
+    Freeze authority: ${d.authorities_verified ? (d.freeze_authority ? esc(d.freeze_authority) : '<span class="nodata">none</span>') : '<span class="nodata">unverified (RPC lookup failed)</span>'}<br>
+    ${d.is_stablecoin ? `<div class="stable">Stablecoin — ${esc(d.stablecoin_note || '')}. Mint/freeze authorities are exempted from the risk score: issuer control is normal for a regulated stablecoin, not a rug signal.</div>` : ''}
+    <span class="attr">Data by CoinGecko API</span></div>`;
+  h += '<div class="card"><b>Findings</b><ul>' + d.findings.map(f =>
+    `<li class="flag-${f.severity}"><b>[${f.severity}]</b> ${esc(f.text)}</li>`).join('') + '</ul></div>';
+  h += '<div class="card"><b>Agent investigation steps</b><ol>' + d.steps.map(s =>
+    `<li><b>Step ${s.step} — ${esc(s.name)}</b> [${esc(s.status)}]<br>${esc(s.detail)}</li>`).join('') + '</ol></div>';
+  h += '<div class="card"><b>Sources</b><ul>' + d.sources.map(s =>
+    `<li><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.label)}</a></li>`).join('') + '</ul><span class="attr">Data by CoinGecko API</span></div>';
+  // Optional on-chain action 1 — Memo attestation (Phantom-signed, user pays fee)
+  h += `<div class="card"><b>Optional: Memo attestation (on-chain record)</b><br>
+    <span class="attr">Signs a short memo with this report's verdict + SHA-256 hash via Phantom. Optional — costs a small SOL fee (~0.000005 SOL) paid by your wallet. SolLens never sees your private key; nothing is sent automatically — you approve in Phantom.</span><br>
+    <button id="memoBtn" onclick="signMemo()" ${phantomAvailable() ? '' : 'disabled'}>Sign Memo attestation with Phantom</button>
+    <span id="memoStatus">${phantomAvailable() ? '' : 'Phantom wallet not detected in this browser.'}</span>
+    <br><span class="attr">Data by CoinGecko API</span></div>`;
+  // Optional on-chain action 2 — Jupiter quote (display only, never executes)
+  h += `<div class="card"><b>Jupiter swap quote (display only)</b><br>
+    <input type="text" id="quoteAmount" value="1" style="width:6rem"> ${esc(d.token?.symbol || 'token')} → USDC
+    <button onclick="getQuote()">Get quote</button>
+    <div id="quoteOut"></div>
+    <span class="attr">Quote only — no swap is executed. Quote by Jupiter.</span></div>`;
+  h += '<details><summary>Raw JSON report</summary><pre>' + esc(JSON.stringify(d, null, 2)) + '</pre></details>';
+  out.innerHTML = h;
+}
+
+async function signMemo() {
+  const st = document.getElementById('memoStatus');
+  if (!lastReport) { st.textContent = 'Analyze a token first.'; return; }
+  if (!phantomAvailable()) { st.textContent = 'Phantom wallet not detected in this browser.'; return; }
+  if (typeof solanaWeb3 === 'undefined') { st.textContent = 'Solana web3.js library failed to load (CDN unreachable).'; return; }
+  try {
+    st.textContent = 'Preparing memo…';
+    const r = await fetch('/api/memo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ report: lastReport }) });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { st.textContent = 'Memo draft failed: ' + esc(d.error || r.status); return; }
+    if (!d.blockhash) { st.textContent = 'Could not fetch a recent blockhash from the Solana RPC — try again.'; return; }
+    const provider = window.solana;
+    await provider.connect();
+    const tx = new solanaWeb3.Transaction();
+    tx.add(new solanaWeb3.TransactionInstruction({
+      programId: new solanaWeb3.PublicKey(d.memo_program_id),
+      keys: [],
+      data: new TextEncoder().encode(d.memo),
+    }));
+    tx.feePayer = provider.publicKey;
+    tx.recentBlockhash = d.blockhash;
+    st.textContent = 'Waiting for Phantom signature… (check your wallet popup)';
+    // Preferred path: Phantom signs AND sends via its own connection
+    // (signAndSendTransaction), so no backend relay is needed. Fallback:
+    // sign locally, then relay the signed bytes through our server.
+    if (typeof provider.signAndSendTransaction === 'function') {
+      const res = await provider.signAndSendTransaction(tx);
+      st.innerHTML = 'Memo attested on-chain. Signature: <code>' + esc(res.signature) + '</code> — <a href="https://solscan.io/tx/' + esc(res.signature) + '" target="_blank" rel="noopener">view on Solscan</a>';
+      return;
+    }
+    const signed = await provider.signTransaction(tx);
+    st.textContent = 'Signature received — relaying to Solana…';
+    const bytes = new Uint8Array(signed.serialize());
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const rr = await fetch('/api/relay-tx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx: btoa(bin) }) });
+    const rd = await rr.json();
+    if (!rr.ok || !rd.ok) { st.textContent = 'Relay failed: ' + esc(rd.error || rr.status); return; }
+    st.innerHTML = 'Memo attested on-chain. Signature: <code>' + esc(rd.signature) + '</code> — <a href="' + esc(rd.explorer_url) + '" target="_blank" rel="noopener">view on Solscan</a>';
+  } catch (e) {
+    st.textContent = 'Memo attestation failed: ' + e.message;
+  }
+}
+
+async function getQuote() {
+  const mint = document.getElementById('mint').value.trim();
+  const amt = (document.getElementById('quoteAmount').value || '1').trim();
+  const q = document.getElementById('quoteOut');
+  if (!mint) { q.innerHTML = '<span class="nodata">Analyze a token first.</span>'; return; }
+  q.textContent = 'Fetching quote…';
+  try {
+    const r = await fetch('/api/quote?mint=' + encodeURIComponent(mint) + '&amount=' + encodeURIComponent(amt));
+    const d = await r.json();
+    if (!d.ok) { q.innerHTML = '<span class="nodata">no data</span> — quote unavailable: ' + esc(d.error || 'unknown error'); return; }
+    const sym = (lastReport && lastReport.token && lastReport.token.symbol) || 'token';
+    const outAmt = d.out_amount_ui !== null
+      ? d.out_amount_ui.toLocaleString(undefined, { maximumFractionDigits: 6 })
+      : d.out_amount_atomic;
+    q.innerHTML = esc(amt) + ' ' + esc(sym) + ' → ~' + esc(outAmt) + ' USDC'
+      + (d.price_impact_pct !== null ? ' · price impact ' + esc(d.price_impact_pct) + '%' : '')
+      + '<br><span class="attr">Quote only — no swap is executed. Quote by Jupiter.</span>';
+  } catch (e) { q.innerHTML = '<span class="nodata">no data</span> — ' + esc(e.message); }
+}
+
+async function loadWallet() {
+  const a = document.getElementById('wallet').value.trim();
+  const o = document.getElementById('walletOut');
+  if (!a) { o.innerHTML = '<p>Enter a wallet address first.</p>'; return; }
+  o.innerHTML = '<p>Loading holdings…</p>';
+  const r = await fetch('/api/wallet?address=' + encodeURIComponent(a));
+  const d = await r.json();
+  if (!r.ok || !d.ok) { o.innerHTML = '<p>Error: ' + esc(d.error || r.status) + '</p>'; return; }
+  o.innerHTML = '<div class="card"><b>SPL holdings (' + d.holdings.length + ')</b><ul>' +
+    d.holdings.map(x => `<li><code>${esc(x.mint)}</code> — ${esc(x.amount)}</li>`).join('') +
+    '</ul><p>Click a mint to analyze it: paste it into the mint field above.</p></div>';
+}
+</script>
+</body>
+</html>
