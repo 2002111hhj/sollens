@@ -1,0 +1,12 @@
+# Secrets & local notes — never publish these
+.env
+.env.local
+
+# Dev / OS artifacts
+node_modules/
+*.log
+.DS_Store
+
+# Working notes (contain private details — not part of the submission)
+PLAN.md
+TEST-LOG.md
