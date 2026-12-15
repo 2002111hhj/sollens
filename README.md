@@ -1,5 +1,4 @@
 # SolLens — Solana Token Pre-Trade / Portfolio Risk Agent
-**Live demo:** https://sollens.onrender.com — free instance, the first visit after idle can take about a minute to wake up.
 
 Long Tail hackathon entry (AI Agents with CoinGecko Data track, CoinGecko × Superteam).
 Minimal runnable version: a deterministic multi-step agent loop (no LLM required)
@@ -28,6 +27,7 @@ Given a token mint address (and optionally a wallet address), the agent investig
 2. **OHLCV + recent trades** (CoinGecko onchain) — wash-trading / whale flags
 3. **Solana on-chain checks via RPC** — mint authority, freeze authority, token supply, top-20 holder concentration
 4. **Peer comparison** (established tokens only) — CoinGecko categories
+5. **Threat signals (Webacy)** — known scam / drainer / sanctioned-address data (optional key)
 
 Branching: low liquidity (< $50k) → extra pool-depth check; new token (pool < 30 days)
 → authority & holder checks carry extra weight; established token (mcap ≥ $10M) → peer comparison.
@@ -79,7 +79,31 @@ COINGECKO_DEMO_API_KEY=your_demo_key   # optional; without it, public endpoints 
 COINGECKO_API_BASE=https://api.coingecko.com/api/v3   # default; override only for a mirror/proxy (used by tests)
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com   # default public endpoint; set a Helius/QuickNode URL if it 403s
 PORT=3000
+WEBACY_API_KEY=            # optional; free Demo key from developers.webacy.com
 ```
+
+## Webacy threat signals
+
+With `WEBACY_API_KEY` set (free Demo key from developers.webacy.com), step 5
+calls Webacy `GET /addresses/{mint}?chain=sol` and `GET /tokens/{mint}?chain=sol`
+and shows a **Threat signals (Webacy)** section: 0–100 risk bar, issue counts,
+and tag chips, each labelled with its endpoint. This is the signal class
+CoinGecko + RPC cannot provide — whether the mint is a known drainer, scam, or
+sanctioned address. (Webacy contract endpoints are EVM-only and are not used.)
+
+Scoring weight: Webacy contributes at most **20 points** to the risk max.
+Effective risk (max of address/token score) ≥ 70, or any
+sanctioned/drainer/scam/honeypot/rugpull/malicious tag, adds 20 points and a
+high finding; 40–69 adds 10 points; below 40 adds 0. Webacy can only add
+flags — a clean Webacy result never subtracts points from other checks.
+
+Free-tier limits: the Demo plan is 500 CU/month (~100 address-risk calls) at
+1 request/second, so calls are sequential and results are cached per mint for
+24h (no-data cached 1h). Any failure — no key, 401/402/403/404/429, timeout —
+is reported as **no-data and never scored**; no score is ever fabricated.
+Without a key the section shows "no data — Webacy API key not configured" and
+the rest of the report is unaffected. Tests: `node test-webacy.js` (mock
+Webacy/CoinGecko/RPC; high risk, low risk, 403, timeout, no key).
 
 Without a CoinGecko demo key the server uses the public endpoints with a 60-second
 server-side cache and reports rate-limit / failure states instead of fabricating data.
@@ -107,6 +131,7 @@ Any field the APIs don't return is shown as **"no data"**.
 | Top-20 holder concentration | Solana RPC `getTokenLargestAccounts` |
 | Wallet SPL holdings | Solana RPC `getTokenAccountsByOwner` |
 | Jupiter swap quote (display only) | Jupiter Lite API `lite-api.jup.ag/swap/v1/quote` (free, no key; `api.jup.ag` fallback) |
+| Threat signals (overall risk, issue tags) | Webacy `GET /addresses/{mint}?chain=sol`, `GET /tokens/{mint}?chain=sol` (optional key; no-data without one) |
 | Memo attestation text + blockhash | Server-drafted from the report (SHA-256) + Solana RPC `getLatestBlockhash`; signed in the browser by Phantom |
 
 ## Known limitations (minimal version)

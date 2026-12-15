@@ -32,6 +32,12 @@ const PORT = Number(process.env.PORT || 3000);
 const CG_BASE = process.env.COINGECKO_API_BASE || 'https://api.coingecko.com/api/v3';
 const CG_KEY = process.env.COINGECKO_DEMO_API_KEY || ''; // optional demo key
 const RPC_URL = process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com';
+// Webacy (DD.xyz) threat signals — optional. Free Demo plan: 500 CU/month
+// (~100 address-risk calls) at 1 rps, so results are cached per mint for
+// 24h. Key is read from env only and sent as the x-api-key header; it never
+// appears in responses, sources, or logs. WEBACY_API_BASE is a test hook.
+const WEBACY_KEY = process.env.WEBACY_API_KEY || '';
+const WEBACY_BASE = (process.env.WEBACY_API_BASE || 'https://api.webacy.com').replace(/\/+$/, '');
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 // ---- server-side cache (CoinGecko free tier is rate-limited) ----------------
@@ -112,6 +118,140 @@ function detectStablecoin(mint, token) {
 
 // ---- risk scoring -----------------------------------------------------------
 function score(points, max) { return Math.max(0, Math.min(100, Math.round((points / max) * 100))); }
+
+// ---- Webacy threat signals --------------------------------------------------
+// GET /addresses/{mint}?chain=sol (threat risks: overallRisk 0-100 + issues)
+// and GET /tokens/{mint}?chain=sol (score at data.risk.overallRisk; may 403
+// on the free Demo plan). Contract endpoints are EVM-only, so they are not
+// used. Any failure — no key, 401/402/403/404/429/5xx, timeout, network —
+// is recorded as no-data and never scored: a missing Webacy answer is not
+// evidence the token is safe, and never a fabricated score.
+const WEBACY_CACHE_TTL_OK_MS = 24 * 3600 * 1000;
+const WEBACY_CACHE_TTL_NODATA_MS = 3600 * 1000;
+const webacyCache = new Map(); // mint -> { at, value }
+
+function webacyNum(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+  return null;
+}
+function webacyTagsFromIssues(issues) {
+  const out = [];
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    if (!issue || typeof issue !== 'object') continue;
+    for (const t of Array.isArray(issue.tags) ? issue.tags : [issue]) {
+      if (!t || typeof t !== 'object') continue;
+      const key = String(t.key || t.id || t.name || '').trim();
+      const name = String(t.name || t.key || '').trim();
+      const severity = String(t.severity || t.level || '').trim().toLowerCase();
+      if (key || name) out.push({ key, name, severity });
+    }
+  }
+  return out;
+}
+function webacyDedupeTags(tags, limit = 12) {
+  const seen = new Set();
+  const out = [];
+  for (const t of Array.isArray(tags) ? tags : []) {
+    const id = String((t && (t.key || t.name)) || '').toLowerCase();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ key: t.key || '', name: t.name || t.key || '', severity: t.severity || '' });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+async function webacyFetch(pathname) {
+  try {
+    const res = await fetch(`${WEBACY_BASE}${pathname}`, {
+      headers: { 'x-api-key': WEBACY_KEY, accept: 'application/json' },
+      signal: AbortSignal.timeout(4000),
+    });
+    let body = null;
+    try { body = await res.json(); } catch { body = null; }
+    return { ok: res.ok, status: res.status, body, error: res.ok ? null : `HTTP ${res.status}` };
+  } catch (e) {
+    return { ok: false, status: 0, body: null, error: e && e.name === 'TimeoutError' ? 'timeout' : `network error: ${e.message}` };
+  }
+}
+async function webacyThreatSignals(mint) {
+  const cached = webacyCache.get(mint);
+  if (cached) {
+    const ttl = cached.value.status === 'ok' ? WEBACY_CACHE_TTL_OK_MS : WEBACY_CACHE_TTL_NODATA_MS;
+    if (Date.now() - cached.at < ttl) return cached.value;
+  }
+  const store = (value) => { webacyCache.set(mint, { at: Date.now(), value }); return value; };
+  if (!WEBACY_KEY) {
+    return store({ status: 'no-data', reason: 'Webacy API key not configured (WEBACY_API_KEY unset) — threat-signal check skipped, not scored.', endpoints: [] });
+  }
+  const addressPath = `/addresses/${encodeURIComponent(mint)}?chain=sol`;
+  const tokenPath = `/tokens/${encodeURIComponent(mint)}?chain=sol`;
+  const endpoints = [
+    { label: 'Webacy threat risks (GET /addresses/{mint}?chain=sol)', url: `${WEBACY_BASE}${addressPath}` },
+    { label: 'Webacy token risk (GET /tokens/{mint}?chain=sol)', url: `${WEBACY_BASE}${tokenPath}` },
+  ];
+  // Sequential, not parallel: the Demo plan allows 1 request/second.
+  const addressRes = await webacyFetch(addressPath);
+  const tokenRes = await webacyFetch(tokenPath);
+  const addressBody = addressRes.ok && addressRes.body && typeof addressRes.body === 'object' ? addressRes.body : null;
+  const tokenBody = tokenRes.ok && tokenRes.body && typeof tokenRes.body === 'object' ? tokenRes.body : null;
+  const addressIssues = addressBody
+    ? (Array.isArray(addressBody.issues) ? addressBody.issues
+      : (addressBody.details && Array.isArray(addressBody.details.issues) ? addressBody.details.issues : []))
+    : [];
+  const tokenIssues = tokenBody
+    ? (Array.isArray(tokenBody.issues) ? tokenBody.issues
+      : (tokenBody.data && Array.isArray(tokenBody.data.issues) ? tokenBody.data.issues
+        : (tokenBody.details && Array.isArray(tokenBody.details.issues) ? tokenBody.details.issues : [])))
+    : [];
+  const overallRisk = addressBody ? webacyNum(addressBody.overallRisk) : null;
+  const tokenRisk = tokenBody
+    ? (webacyNum(tokenBody.data && tokenBody.data.risk && tokenBody.data.risk.overallRisk)
+      ?? webacyNum(tokenBody.risk && tokenBody.risk.overallRisk)
+      ?? webacyNum(tokenBody.data && tokenBody.data.overallRisk))
+    : null;
+  if (overallRisk === null && tokenRisk === null) {
+    const reason = !addressBody && !tokenBody
+      ? `Webacy unavailable (addresses: ${addressRes.error || 'no data'}; tokens: ${tokenRes.error || 'no data'}) — threat-signal check skipped, not scored.`
+      : 'Webacy returned no risk score — threat-signal check skipped, not scored.';
+    return store({ status: 'no-data', reason, endpoints });
+  }
+  const tags = webacyDedupeTags([...webacyTagsFromIssues(addressIssues), ...webacyTagsFromIssues(tokenIssues)]);
+  return store({
+    status: 'ok',
+    overall_risk: overallRisk,
+    token_risk: tokenRisk,
+    issue_count: addressBody ? (webacyNum(addressBody.count) ?? addressIssues.length) : tokenIssues.length,
+    medium_count: addressBody ? (webacyNum(addressBody.medium) ?? tags.filter((t) => t.severity.includes('med')).length) : tags.filter((t) => t.severity.includes('med')).length,
+    high_count: addressBody ? (webacyNum(addressBody.high) ?? tags.filter((t) => t.severity.includes('high')).length) : tags.filter((t) => t.severity.includes('high')).length,
+    tags,
+    analyzed_at: (addressBody && (addressBody.analyzed_at || addressBody.analyzedAt)) || (tokenBody && (tokenBody.analyzed_at || tokenBody.analyzedAt)) || null,
+    endpoints,
+  });
+}
+// Webacy can only ADD flags/points (max 20 of the risk max); a clean Webacy
+// result never subtracts points earned by other checks. No-data adds 0/0.
+function webacyRiskPoints(webacy) {
+  if (!webacy || webacy.status !== 'ok') return { points: 0, max: 0, flags: [] };
+  const risks = [webacy.overall_risk, webacy.token_risk].filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const effective = risks.length ? Math.max(...risks) : null;
+  const endpoint = (typeof webacy.token_risk === 'number'
+    && (typeof webacy.overall_risk !== 'number' || webacy.token_risk > webacy.overall_risk))
+    ? 'GET /tokens/{mint}?chain=sol' : 'GET /addresses/{mint}?chain=sol';
+  const flags = [];
+  let points = 0;
+  if (effective !== null) {
+    if (effective >= 70) { points = 20; flags.push({ severity: 'high', text: `Webacy threat risk ${Math.round(effective)}/100 (Webacy ${endpoint}) — known-threat signals on this mint.` }); }
+    else if (effective >= 40) { points = 10; flags.push({ severity: 'medium', text: `Webacy threat risk ${Math.round(effective)}/100 (Webacy ${endpoint}) — elevated threat signals.` }); }
+    else flags.push({ severity: 'low', text: `Webacy checked this mint: threat risk ${Math.round(effective)}/100 (Webacy ${endpoint}), no major threat flags.` });
+  }
+  const matched = (webacy.tags || []).filter((t) => /sanction|drainer|scam|honeypot|rugpull|malicious/i.test(`${t.key} ${t.name}`));
+  if (matched.length) {
+    points = 20;
+    flags.push({ severity: 'high', text: `Webacy flagged this mint: ${matched.map((t) => t.name || t.key).slice(0, 3).join(', ')} (Webacy GET /addresses/{mint}?chain=sol).` });
+  }
+  return { points: Math.min(20, points), max: 20, flags };
+}
 
 // ---- deterministic agent loop ----------------------------------------------
 // Steps are recorded in order with their sources, so the verdict is auditable.
@@ -429,10 +569,27 @@ async function analyzeToken(mint) {
       detail: 'Skipped — token is not established (market cap below $10M or unavailable); peer comparison would not be meaningful.' });
   }
 
+  // STEP 5 — Webacy threat signals (known scam/drainer/sanctioned-address
+  // data CoinGecko + RPC cannot provide). Optional key; no-data is never
+  // scored, and a clean result never subtracts other checks' points.
+  const webacy = await webacyThreatSignals(mint);
+  for (const ep of webacy.endpoints || []) addSource(ep.label, ep.url);
+  const webacyPoints = webacyRiskPoints(webacy);
+  riskPoints += webacyPoints.points;
+  riskMax += webacyPoints.max;
+  for (const f of webacyPoints.flags) flag(f.severity, f.text);
+  steps.push({
+    step: 5, name: 'Threat signals (Webacy)',
+    status: webacy.status === 'ok' ? 'ok' : 'no-data',
+    detail: webacy.status === 'ok'
+      ? `overall_risk=${webacy.overall_risk ?? 'no data'} token_risk=${webacy.token_risk ?? 'no data'} issues=${webacy.issue_count} (high=${webacy.high_count}, medium=${webacy.medium_count}); tags: ${(webacy.tags || []).map((t) => t.name || t.key).join(', ') || 'none'}; +${webacyPoints.points}/${webacyPoints.max} risk points (Webacy can only add flags).`
+      : webacy.reason,
+  });
+
   // If no check returned any data at all (no CoinGecko identity, no pools,
-  // no RPC mint data), there is nothing to score — report UNKNOWN instead of
-  // a LOW 0/100 that would look like a clean bill of health.
-  const hasAnyData = Boolean(token) || pools.length > 0 || Boolean(mintInfo);
+  // no RPC mint data, no Webacy score), there is nothing to score — report
+  // UNKNOWN instead of a LOW 0/100 that would look like a clean bill of health.
+  const hasAnyData = Boolean(token) || pools.length > 0 || Boolean(mintInfo) || webacy.status === 'ok';
   let riskScore, verdict;
   if (!hasAnyData) {
     riskScore = null;
@@ -464,14 +621,16 @@ async function analyzeToken(mint) {
     risk_score: riskScore,
     verdict,
     findings,
+    webacy,
     steps,
     sources,
-    attribution: 'Data by CoinGecko API',
+    attribution: 'Data by CoinGecko API · Threat signals by Webacy',
     notes: [
       'Fields the APIs did not return are shown as null / "no data" — never estimated.',
       'CoinGecko /onchain/* endpoints require a demo API key (401 without one); without a key, basic token data comes from the no-key contract + simple-price endpoints and pool/OHLCV/trade checks are skipped as no-data.',
       'Timeouts, network errors and rate limits are recorded as no-data and never scored: a failed CoinGecko lookup is not "unknown token", and a failed RPC lookup is not "unverified authorities". If no check returns any data, the verdict is UNKNOWN with no score.',
       'Stablecoin exemption: for regulated stablecoins, active mint/freeze authorities are normal issuer control and are not scored; the authority facts are still reported.',
+      'Webacy threat signals (step 5) come from GET /addresses/{mint}?chain=sol and GET /tokens/{mint}?chain=sol. They can only add flags/points (max 20 of the risk max); a clean Webacy result never subtracts other checks\' points, and any Webacy failure (no key, 403, 429, timeout) is no-data and not scored. Free Demo plan is 500 CU/month, so results are cached per mint for 24h.',
       'This is a risk research tool, not investment advice. Memo attestation / Jupiter quote display only; no transaction is executed by the analysis itself.',
     ],
   };
@@ -653,7 +812,7 @@ const server = http.createServer(async (req, res) => {
     if (!r.ok) return json(res, 502, { ok: false, error: r.error });
     return json(res, 200, { ok: true, signature: r.result, explorer_url: `https://solscan.io/tx/${r.result}` });
   }
-  if (u.pathname === '/api/health') return json(res, 200, { ok: true, coingecko_key_configured: Boolean(CG_KEY), rpc_url: RPC_URL.replace(/api-key=[^&]*/i, 'api-key=***'), cache_entries: cache.size });
+  if (u.pathname === '/api/health') return json(res, 200, { ok: true, coingecko_key_configured: Boolean(CG_KEY), webacy_key_configured: Boolean(WEBACY_KEY), rpc_url: RPC_URL.replace(/api-key=[^&]*/i, 'api-key=***'), cache_entries: cache.size });
 
   // static frontend
   let file = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\//, '');
@@ -668,6 +827,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`SolLens running at http://localhost:${PORT}`);
+  console.log(`Webacy API key: ${WEBACY_KEY ? 'configured' : 'NOT set (threat signals show no-data)'}`);
   console.log(`CoinGecko demo key: ${CG_KEY ? 'configured' : 'NOT set (public endpoints, cached)'}`);
   console.log(`Solana RPC: ${RPC_URL}`);
 });
