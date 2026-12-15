@@ -78,6 +78,12 @@ a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
 .auth .k{color:var(--muted)}
 .stable{margin-top:16px;background:#ddf4ff;border:1px solid #b6e3ff;color:#0550ae;border-radius:8px;padding:10px 14px;font-size:15px}
 .findings{border-top:1px solid var(--border);padding:20px 28px}
+.threat{border-top:1px solid var(--border);padding:20px 28px}
+.threat h2{font-size:18px;margin:0 0 12px}
+.threat .src{font-size:14px;color:var(--muted);margin-top:10px}
+.threat .counts{font-size:15px;color:var(--muted);margin-top:2px}
+.threat .tagchips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.threat .tagchips .chip{font-size:14px;padding:4px 12px}
 .findings h2,.actions h2{font-size:18px;margin:0 0 12px}
 .finding{display:flex;gap:12px;padding:9px 0;border-bottom:1px solid #eaeef2;font-size:15px;align-items:flex-start}
 .finding:last-child{border-bottom:none}
@@ -131,7 +137,7 @@ footer{margin-top:40px;padding-top:20px;border-top:1px solid var(--border);color
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="#0969da" stroke-width="2.4"/><line x1="15.5" y1="15.5" x2="21" y2="21" stroke="#0969da" stroke-width="2.4" stroke-linecap="round"/></svg>
       SolLens
     </div>
-    <div class="attr">Data by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener">CoinGecko API</a></div>
+    <div class="attr">Data by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noopener">CoinGecko API</a> · Threat signals by Webacy</div>
   </div>
 
   <div class="hero">
@@ -174,7 +180,7 @@ footer{margin-top:40px;padding-top:20px;border-top:1px solid var(--border);color
   </details>
 
   <footer>
-    Data by CoinGecko API · On-chain data via Solana RPC · Research tool, not investment advice.
+    Data by CoinGecko API · Threat signals by Webacy · On-chain data via Solana RPC · Research tool, not investment advice.
     Analysis never executes a swap — Jupiter quotes are display-only, memo attestation is an optional user-signed transaction.
   </footer>
 </div>
@@ -216,7 +222,7 @@ async function analyze(){
   const btn=document.getElementById('analyzeBtn');
   if(!mint){ out.innerHTML='<div class="error">Enter a mint address first.</div>'; return; }
   btn.disabled=true; btn.textContent='Analyzing…';
-  out.innerHTML='<div class="panel"><div class="skeleton"><div class="sk" style="width:40%"></div><div class="sk" style="width:85%"></div><div class="sk" style="width:70%"></div><div class="sk" style="width:55%"></div><div style="color:var(--muted);font-size:15px">Investigating — CoinGecko onchain → trades → Solana RPC → peers…</div></div></div>';
+  out.innerHTML='<div class="panel"><div class="skeleton"><div class="sk" style="width:40%"></div><div class="sk" style="width:85%"></div><div class="sk" style="width:70%"></div><div class="sk" style="width:55%"></div><div style="color:var(--muted);font-size:15px">Investigating — CoinGecko onchain → trades → Solana RPC → peers → Webacy threat signals…</div></div></div>';
   let r;
   try{ r=await fetch('/api/analyze?mint='+encodeURIComponent(mint)); }
   catch(e){ out.innerHTML='<div class="error">Network error: '+esc(e.message)+'</div>'; btn.disabled=false; btn.textContent='Analyze'; return; }
@@ -225,6 +231,44 @@ async function analyze(){
   if(!r.ok){ out.innerHTML='<div class="error">Error: '+esc(d.error||r.status)+'</div>'; return; }
   lastReport=d;
   render(d);
+}
+
+
+function threatSignalsHtml(d){
+  const w=d.webacy||null;
+  let body='';
+  if(!w||w.status!=='ok'){
+    const reason=w&&w.reason?String(w.reason):'not available';
+    body=bar('Webacy threat risk','no data',null,'#8c959f',[{at:40,label:'40'},{at:70,label:'70'}])
+      +'<div class="counts">'+esc(reason)+' No score is inferred from missing data.</div>';
+  }else{
+    const nums=[w.overall_risk,w.token_risk].filter(v=>typeof v==='number'&&isFinite(v));
+    const risk=nums.length?Math.max(...nums):null;
+    if(risk===null){
+      body=bar('Webacy threat risk','no data',null,'#8c959f',[{at:40,label:'40'},{at:70,label:'70'}])
+        +'<div class="counts">Webacy returned no risk score. No score is inferred from missing data.</div>';
+    }else{
+      const color=risk>=70?'#cf222e':risk>=40?'#bf8700':'#1a7f37';
+      body=bar('Webacy threat risk',Math.round(risk)+'/100',risk,color,[{at:40,label:'40'},{at:70,label:'70'}]);
+      const counts=[];
+      if(typeof w.issue_count==='number') counts.push(w.issue_count+' issue'+(w.issue_count===1?'':'s'));
+      if(w.high_count>0) counts.push(w.high_count+' high');
+      if(w.medium_count>0) counts.push(w.medium_count+' medium');
+      if(counts.length) body+='<div class="counts">'+esc(counts.join(' · '))+'</div>';
+      const tags=Array.isArray(w.tags)?w.tags:[];
+      if(tags.length){
+        body+='<div class="tagchips">'+tags.map(t=>{
+          const sev=String(t.severity||'').toLowerCase();
+          const cls=sev.includes('high')?'high':(sev.includes('med')?'med':'gray');
+          return '<span class="chip '+cls+'">'+esc(t.name||t.key||'unknown')+'</span>';
+        }).join('')+'</div>';
+      }
+    }
+  }
+  return '<div class="threat"><h2>Threat signals (Webacy)</h2>'+body
+    +'<div class="src">Source: Webacy GET /addresses/{mint}?chain=sol'
+    +((w&&typeof w.token_risk==='number')?' + GET /tokens/{mint}?chain=sol':'')
+    +' · known scam / drainer / sanctioned-address signals</div></div>';
 }
 
 function render(d){
@@ -278,6 +322,7 @@ function render(d){
   if(d.is_stablecoin) h+=`<div class="stable">Stablecoin — ${esc(d.stablecoin_note||'')}. Issuer mint/freeze control is normal here and exempted from the score.</div>`;
   h+='</div></div>';
 
+  h+=threatSignalsHtml(d);
   h+='<div class="findings"><h2>Findings</h2>'
     +(d.findings||[]).map(f=>`<div class="finding"><span class="dot ${esc(f.severity)}"></span><span>${esc(f.text)}</span></div>`).join('')
     +'</div>';
